@@ -50,6 +50,9 @@ void nxgal_window_set_layer(void *layer) {
 void nxgal_window_set_size(int32_t w, int32_t h) { width = w; height = h; }
 static int fit_w, fit_h;
 int s2a_screen_fit(int pw, int ph) { fit_w = pw; fit_h = ph; return 0; }   // 宽屏跟窗口比例（runtime/src/widen.c）：只记前端交出的像素尺寸
+const char *s2a_cheats_dir(void) { return ""; }
+const char *s2a_main_build_id(void) { return ""; }
+uint64_t s2a_program_id(void) { return 0; }
 int s2a_hud_on(void) { return 0; }   // 开发浮层（runtime/src/hud.c）在这里不测，关着
 int s2a_hud_text(char *out, size_t n, const s2a_hud_host *h) { (void)h; return snprintf(out, n, "%s", ""); }
 int s2a_hud_brief(char *out, size_t n) { return snprintf(out, n, "%s", ""); }   // 帧率浮层（macos/perf_brief.m，#2207）在这里不测
@@ -69,6 +72,60 @@ int s2a_widen_full(void) { return fake_widen_full; }
 int s2a_screen_w(void) { return fake_screen_w; }
 int s2a_screen_h(void) { return fake_screen_h; }
 static void expect(int ok, const char *what) { if (!ok) { fprintf(stderr, "FAIL: %s\n", what); exit(1); } }
+static void test_cheat_shortcut(void) {
+    S2AMacDelegate *delegate = [S2AMacDelegate new];
+    delegate.window = [[NSWindow alloc] initWithContentRect:NSMakeRect(0, 0, 640, 360)
+        styleMask:NSWindowStyleMaskTitled backing:NSBackingStoreBuffered defer:NO];
+    NSEvent *(^key)(NSEventType, NSEventModifierFlags, BOOL) = ^(NSEventType type, NSEventModifierFlags flags, BOOL repeat) {
+        return [NSEvent keyEventWithType:type location:NSZeroPoint modifierFlags:flags timestamp:0
+            windowNumber:delegate.window.windowNumber context:nil characters:@"Ω" charactersIgnoringModifiers:@"z"
+            isARepeat:repeat keyCode:6];
+    };
+    NSEventModifierFlags option = NSEventModifierFlagOption;
+    NSEvent *plain = key(NSEventTypeKeyDown, 0, NO);
+    NSEvent *extra = key(NSEventTypeKeyDown, option | NSEventModifierFlagControl, NO);
+    expect([delegate routeCheatKey:plain] == plain && [delegate routeCheatKey:extra] == extra,
+           "other Z bindings pass through to the game");
+    NSEvent *down = key(NSEventTypeKeyDown, option, NO);
+    expect(![delegate routeCheatKey:down] && cheat_panel.superview == delegate.window.contentView,
+           "Option-Z opens the cheat panel when the generated character is Omega");
+    S2ACheatPanel *opened = cheat_panel;
+    [delegate routeCheatKey:key(NSEventTypeKeyDown, option, YES)];
+    [delegate routeCheatKey:key(NSEventTypeKeyUp, option, NO)];
+    expect(cheat_panel == opened, "repeat and key up leave the panel open");
+    expect(![delegate routeCheatKey:down] && !cheat_panel, "second Option-Z closes the panel");
+}
+static void test_cheat_navigation(void) {
+    NSURL *dir = [NSURL fileURLWithPath:[NSTemporaryDirectory() stringByAppendingPathComponent:NSUUID.UUID.UUIDString]];
+    expect([NSFileManager.defaultManager createDirectoryAtURL:dir withIntermediateDirectories:NO attributes:nil error:nil],
+           "create navigation fixture directory");
+    NSMutableString *entries = [NSMutableString string];
+    for (int i = 0; i < 12; i++) [entries appendFormat:@"[Entry %d]\n40000000 00000000 00000000\n", i];
+    expect([entries writeToURL:[dir URLByAppendingPathComponent:@"entries.txt"] atomically:YES encoding:NSUTF8StringEncoding error:nil],
+           "write navigation fixture");
+    S2ACheatPanel *panel = [[S2ACheatPanel alloc] initWithDirectory:dir titleID:1 buildID:@"" close:^{}];
+    NSTableView *table = nil;
+    for (NSView *child in panel.subviews) if ([child isKindOfClass:NSScrollView.class]) table = ((NSScrollView *)child).documentView;
+    expect(table != nil && table.selectedRow == 1, "first entry selected after the file heading");
+    [panel navigateHeld:1 atTime:0];
+    [panel navigateHeld:1 atTime:0.25];
+    expect(table.selectedRow == 2, "tap moves immediately and waits before repeating");
+    [panel navigateHeld:1 atTime:0.27];
+    [panel navigateHeld:1 atTime:0.34];
+    expect(table.selectedRow == 4, "held direction advances repeatedly");
+    [panel navigateHeld:1 atTime:1.05];
+    [panel navigateHeld:1 atTime:1.09];
+    expect(table.selectedRow == 6, "long hold accelerates without catching up missed frames");
+    [panel navigateHeld:-1 atTime:1.10];
+    [panel navigateHeld:0 atTime:1.11];
+    [panel navigateHeld:0 atTime:1.9];
+    expect(table.selectedRow == 5, "reversal is immediate and release stops navigation");
+    [panel toggleSelection];
+    expect(table.selectedRow == 5, "status refresh preserves the selection");
+    [panel navigateHeld:-1 atTime:1.91];
+    expect(table.selectedRow == 4, "a fresh tap moves immediately after release");
+    [NSFileManager.defaultManager removeItemAtURL:dir error:nil];
+}
 static uint64_t g_fake_mouse_ns;   // #2131 鼠标时间窗的假时钟
 static uint64_t fake_mouse_now(void) { return g_fake_mouse_ns; }
 static void expectf(int ok, const char *fmt, ...) { if (!ok) { va_list a; va_start(a, fmt); fputs("FAIL: ", stderr); vfprintf(stderr, fmt, a); fputc('\n', stderr); va_end(a); exit(1); } }
@@ -1972,6 +2029,8 @@ int main(int argc, const char **argv) {
         view.wantsLayer = YES; view.layer = [CAMetalLayer layer]; [view layout];
         expect(width == 640 && height == 360, "view publishes native pixel size");
         expect(fit_w == 640 && fit_h == 360, "view hands the same pixel size to the widen screen (P1-83: the window's aspect follows)");
+        test_cheat_shortcut();
+        test_cheat_navigation();
         puts("Mac input/guide: mappings, identity, snapshots and graphics-mode layer checks passed");
     }
     return 0;

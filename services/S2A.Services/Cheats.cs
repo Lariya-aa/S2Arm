@@ -8,13 +8,14 @@ using System.IO;
 using System.Linq;
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
+using System.Security.Cryptography;
 using System.Text;
 using System.Threading;
 
 namespace S2A.Services
 {
     // 金手指（11-09 B 方案）：玩家导入的 Atmosphere 格式 txt 放 $S2A_DOCS/cheats/（按游戏的文档根，多款容器 = Documents/games/<游戏号>），
-    //   开关存同目录 enabled.txt（每行「文件名/条目名」），缺省全关；界面（ios/vpad_cheats.m）只改这两样，本线程每秒看一次改动时间就重载。
+    //   开关存同目录 enabled.txt（每行「文件名/条目名」），缺省全关；界面（ios/vpad_cheats.m）只改这两样，本线程定期检查改动时间后重载。
     // 指令编译与执行复用 Ryujinx 的 AtmosphereCompiler（完整 Atmosphere 指令集）；进程适配层换成 S2Arm 的游戏内存：
     //   读 = 已映射才读，写 = 页权限可写才写（代码页在苹果上是签名只读页，硬写会崩，改代码类条目记「改代码，不支持」并停用该条）。
     // 文件名是 16 位十六进制时按 Atmosphere 惯例当主程序构建号前 16 位，和本包主程序不符整份跳过（版本不对的地址写进去会把游戏写坏）。
@@ -24,7 +25,7 @@ namespace S2A.Services
     public static unsafe class Cheats
     {
         private const int TickMs = 1000 / 12;   // Atmosphere 每轮间隔 83 ms（Ryujinx TamperMachine 同值）
-        private const int ReloadEveryTicks = 12;
+        private const int ReloadMs = 250;
         private static long _keys;
         private static Thread _thread;
         private static CancellationTokenSource _stop;
@@ -47,7 +48,7 @@ namespace S2A.Services
             foreach (string raw in text.Split('\n'))
             {
                 string line = raw.Trim();
-                if (line.Length == 0) continue;
+                if (line.Length == 0 || line.StartsWith("//", StringComparison.Ordinal) || line[0] == '#') continue;
                 char open = line[0];
                 if (open == '[' || open == '{')
                 {
@@ -105,31 +106,46 @@ namespace S2A.Services
         {
             public Entry Entry; public ITamperProgram Code; public string Status; public bool Off;
             public bool Shipped;   // 文件是电脑出包时随包带来的（文档根 cheats/.packed 记着，runtime/src/cpatch.c seed_cheats）：改代码的条目没编进包 ≠ 手机上导入的
+            // 按住型（键控）条目：包里编成一个槽，运行时只切开关、不写代码
+            public bool IsHold;        // 已确认包里有对应的原生键控槽
+            public string HoldName;    // 合成名 @hold:<四条指令 sha256 前 32 位>:<原条目名>（交原生层寻址用）
+            public long HoldMask;      // 键掩码（ControllerKeys 位）
+            public bool HoldArmed;     // 玩家开着 + 包里有这条 → 解锁了，等键
         }
 
         private static void Run(string dir, CancellationToken stop)
         {
             var programs = new List<Item>();
             string seen = null;
-            for (int tick = 0; !stop.IsCancellationRequested; tick++)
+            long nextReload = Environment.TickCount64;
+            while (!stop.IsCancellationRequested)
             {
-                if (tick % ReloadEveryTicks == 0)
+                long now = Environment.TickCount64;
+                if (now >= nextReload)
                 {
-                    string now = Stamp(dir);
-                    if (now != seen)
+                    nextReload = now + ReloadMs;
+                    string stamp = Stamp(dir);
+                    if (stamp != seen)
                     {
-                        seen = now;
+                        seen = stamp;
                         try { programs = Load(dir); }
-                        catch (Exception e) { Console.Error.WriteLine($"【红】金手指：重载失败 {e.GetType().Name}: {e.Message}"); programs = new List<Item>(); }
+                        catch (Exception e)
+                        {
+                            Console.Error.WriteLine($"【红】金手指：重载失败 {e.GetType().Name}: {e.Message}");
+                            TurnOffMissing(null);
+                            programs = new List<Item>();
+                            seen = null;
+                        }
                         WriteStatus(dir, programs);
-                        // 主程序还没装载（基址 0）：下一轮（约 1 秒后）再重载一次，不等玩家改文件
+                        // 主程序还没装载（基址 0）：下一轮再重载一次，不等玩家改文件
                         if (programs.Exists(p => p.Status == "游戏未装载")) seen = null;
                     }
                 }
                 var (any, changed) = Tick(programs, (ControllerKeys)Volatile.Read(ref _keys));
                 if (changed) WriteStatus(dir, programs);
-                if (stop.WaitHandle.WaitOne(any ? TickMs : TickMs * ReloadEveryTicks / 2)) return;
-                if (!any) tick += ReloadEveryTicks / 2 - 1;
+                // 最后一条可执行指令中途停用也要继续检查文件。重载期限独立于执行节拍。
+                int waitMs = any ? TickMs : (int)Math.Clamp(nextReload - Environment.TickCount64, 0, ReloadMs);
+                if (stop.WaitHandle.WaitOne(waitMs)) return;
             }
         }
 
@@ -142,6 +158,8 @@ namespace S2A.Services
             bool any = false, changed = false; int ready = -1;   // 帧数只在有开着的条目时问（没开任何条目不碰原生层）
             foreach (Item p in programs)
             {
+                // 键控条目：运行时不写代码（代码页写不了），只按真实按键切原生层那个槽
+                if (p.IsHold) { if (TickHold(p, keys, ref changed)) any = true; continue; }
                 if (p.Off || p.Code == null || !p.Code.IsEnabled) continue;
                 any = true;
                 if (ready < 0) ready = Frames() > 0 ? 1 : 0;
@@ -193,7 +211,11 @@ namespace S2A.Services
         private static List<Item> Load(string dir)
         {
             var programs = new List<Item>();
-            if (!Directory.Exists(dir)) return programs;
+            if (!Directory.Exists(dir))
+            {
+                TurnOffMissing(null);
+                return programs;
+            }
             string enabledPath = Path.Combine(dir, "enabled.txt");
             var enabled = new HashSet<string>(File.Exists(enabledPath) ? File.ReadAllLines(enabledPath) : Array.Empty<string>(), StringComparer.Ordinal);
             enabled.Remove("");
@@ -223,6 +245,12 @@ namespace S2A.Services
                 {
                     var p = new Item { Entry = e, Shipped = shipped.Contains(name) };
                     bool on = e.Master ? fileOn : enabled.Contains(e.Key);
+                    // 键控条目：运行时不写代码，由原生层切包里编好的那个槽
+                    if (match && exe != 0 && l != null && LoadHoldEntry(p, e, on, match, loaded: true, (ControllerKeys)Volatile.Read(ref _keys)))
+                    {
+                        programs.Add(p);
+                        continue;
+                    }
                     bool packed = match && exe != 0 && l != null && ToNative(e, on);
                     if (!match) { p.Status = "版本不符"; p.Off = true; }
                     else if (!on) p.Status = "关";
@@ -237,8 +265,8 @@ namespace S2A.Services
                     programs.Add(p);
                 }
             }
-            foreach (string k in _native.Except(seenNative).ToList()) { int s = k.IndexOf('/'); ToNative(new Entry { File = k[..s], Name = k[(s + 1)..] }, false); }
-            int n = 0; foreach (Item p in programs) if (p.Code != null) n++;
+            TurnOffMissing(seenNative);
+            int n = 0; foreach (Item p in programs) if (p.Code != null || p.HoldArmed) n++;
             Console.Error.WriteLine($"金手指：{nfiles} 份文件、{programs.Count} 条，开着 {n} 条（主程序构建号 {buildId}）");
             return programs;
         }
@@ -256,15 +284,111 @@ namespace S2A.Services
             return bid.Length < 16 || (!string.IsNullOrEmpty(buildId) && buildId.StartsWith(bid[..16], StringComparison.OrdinalIgnoreCase));
         }
 
-        // 交原生层开关这条（编进包的才认）→ 编进包了
-        private static bool ToNative(Entry e, bool on)
+        // 交原生层开关这条（编进包的才认）→ 编进包了。单测换成假的原生层
+        internal static Func<string, string, bool, bool> NativeSwitch = (file, name, on) =>
         {
             int r;
-            byte[] f = Encoding.UTF8.GetBytes(e.File + "\0"), n = Encoding.UTF8.GetBytes(e.Name + "\0");
+            byte[] f = Encoding.UTF8.GetBytes(file + "\0"), n = Encoding.UTF8.GetBytes(name + "\0");
             try { fixed (byte* pf = f, pn = n) r = Imports.s2a_cpatch_cheat(pf, pn, on ? 1 : 0); }
             catch (Exception x) when (x is DllNotFoundException or EntryPointNotFoundException) { return false; }
-            if (r == 1) { seenNative.Add(e.Key); if (on) _native.Add(e.Key); else _native.Remove(e.Key); }
             return r == 1;
+        };
+
+        internal static bool ToNative(Entry e, bool on)
+        {
+            bool r = NativeSwitch(e.File, e.Name, on);
+            if (r) { seenNative.Add(e.Key); if (on) _native.Add(e.Key); else _native.Remove(e.Key); }
+            return r;
+        }
+
+        // 按住型（键控）条目：包里编成一个槽，运行时只切开关、不写代码。
+        //   四行形状固定：类型 0 的 32 位 main 常量写（偏移寄存器允许非零，打包器验证它确实是零）/
+        //   8000xxxx（键掩码非零）/ 同一目标的另一条常量写 / 20000000。
+        //   这类条目要改的是游戏代码（代码页在苹果上是签名只读页，运行时写不了）→ 只能编进包；
+        //   运行时按真实按键判：按住时把包里那个槽打开、松开时关掉，槽的开关走原生层 s2a_cpatch_cheat。
+        //   合成名 @hold:<四条原始指令的 sha256 前 32 位十六进制>:<原条目名>：打包器按同一个约定把槽编进包（pack/cpatch.py），
+        //   运行时按它寻址；名字里带哈希是为了同一文件里多个按键条目不撞名。
+        private static readonly bool HoldLog = Environment.GetEnvironmentVariable("S2A_CHEAT_HOLD_LOG") == "1";   // 排查用：默认不记（原生层已经记了开/关）
+
+        // 认按住型候选：四行、严格词形。代码段、原机器字和其余静态安全校验由打包器负责；
+        // 形状相同不等于要接管，LoadHoldEntry 找到对应 @hold 原生槽后才认。
+        internal static bool TryHoldEntry(Entry e, out long mask, out string holdName)
+        {
+            mask = 0; holdName = null;
+            if (e.Master || e.Lines == null || e.Lines.Count != 4) return false;
+            var lines = new string[4];
+            for (int i = 0; i < 4; i++)
+            {
+                string[] words = e.Lines[i].Split((char[])null, StringSplitOptions.RemoveEmptyEntries);
+                int count = i == 1 || i == 3 ? 1 : 3;
+                if (words.Length != count) return false;
+                foreach (string word in words)
+                {
+                    if (word.Length != 8 || !ulong.TryParse(word, System.Globalization.NumberStyles.HexNumber, null, out _)) return false;
+                }
+                lines[i] = string.Join(" ", words).ToUpperInvariant();
+            }
+            if (lines[0][0] != '0' || lines[0][1] != '4' || lines[0][2] != '0' ||
+                lines[0][4] != '0' || lines[0][5] != '0' || lines[1][0] != '8' || lines[3] != "20000000" ||
+                !lines[2].StartsWith(lines[0][..18], StringComparison.Ordinal) ||
+                string.Equals(lines[0][18..], lines[2][18..], StringComparison.Ordinal)) return false;
+            mask = (long)Convert.ToUInt32(lines[1][1..], 16);
+            if (mask == 0) return false;
+            holdName = "@hold:" + HoldHash(lines) + ":" + e.Name;
+            return true;
+        }
+
+        // 四条原始指令逐词大写、行内单空格、行间 LF、无末尾 LF（UTF-8）→ sha256 → 小写十六进制前 32 位
+        private static string HoldHash(string[] lines) =>
+            Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(string.Join("\n", lines)))).ToLowerInvariant()[..32];
+
+        // 找到包里对应的 @hold 槽才接管；同形四行没命中时完整回退到原普通条目路径。
+        internal static bool LoadHoldEntry(Item p, Entry e, bool on, bool match, bool loaded, ControllerKeys keys)
+        {
+            if (!TryHoldEntry(e, out long holdMask, out string holdName)) return false;
+            if (!match) { p.Status = "版本不符"; p.Off = true; return true; }
+            if (!loaded) { p.Status = "游戏未装载"; p.Off = true; return true; }
+            bool held = (keys & (ControllerKeys)holdMask) == (ControllerKeys)holdMask;
+            bool want = on && held;
+            // 未命中绝不改 p 的键控状态：可写数据仍走 Tamper，普通编进包条目仍走原名原生槽。
+            if (!ToNative(new Entry { File = e.File, Name = holdName }, want)) return false;
+            p.IsHold = true; p.HoldMask = holdMask; p.HoldName = holdName;
+            p.HoldArmed = on; p.Off = !on;
+            if (!on) { p.Status = "关"; return true; }
+            p.Status = want ? "键激活" : "就绪";
+            return true;
+        }
+
+        // 键控条目每轮：真实 ControllerKeys 的掩码位全按上才算按住；只在开/关变化时切原生层开关（避免重复查询和重复写入开关状态）
+        internal static bool TickHold(Item p, ControllerKeys keys, ref bool changed)
+        {
+            if (!p.HoldArmed) return false;
+            bool want = (keys & (ControllerKeys)p.HoldMask) == (ControllerKeys)p.HoldMask;
+            string st = want ? "键激活" : "就绪";
+            if (p.Status != st) { p.Status = st; changed = true; }
+            string key = p.Entry.File + "/" + p.HoldName;
+            if (want != _native.Contains(key))
+            {
+                if (!ToNative(new Entry { File = p.Entry.File, Name = p.HoldName }, want))
+                {
+                    p.HoldArmed = false; p.Off = true;
+                    p.Status = p.Shipped ? "改代码，没编进包" : "改代码，不支持";
+                    changed = true;
+                }
+                else if (HoldLog) Console.Error.WriteLine($"金手指：{key} {(want ? "按住 → 开" : "松开 → 关")}");
+            }
+            return true;
+        }
+
+        // 上一轮开着、这一轮文件或条目没了 → 把原生层那个槽关掉（重载删项 / 文件改名 / 条目删了）
+        internal static void TurnOffMissing(HashSet<string> seen)
+        {
+            foreach (string k in _native.Where(k => seen == null || !seen.Contains(k)).ToList())
+            {
+                int s = k.IndexOf('/');
+                if (s < 0) continue;
+                ToNative(new Entry { File = k[..s], Name = k[(s + 1)..] }, false);
+            }
         }
 
         private static void WriteStatus(string dir, List<Item> programs)

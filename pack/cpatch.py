@@ -975,7 +975,26 @@ def _reg_writes(op):
     return set(range(16))
 
 
-def parse_cheats(text):
+def _held_write(lines, writes, text_segment):
+    """Only compile a conditional when the disabled path is the original executable word."""
+    if not text_segment or len(lines) != 4 or len(writes) != 2:
+        return None
+    off, original = writes[0]
+    store = r'(040[0-9A-F]00[0-9A-F]{2} [0-9A-F]{8}) [0-9A-F]{8}'
+    first, second = re.fullmatch(store, lines[0]), re.fullmatch(store, lines[2])
+    if (not first or not second or first[1] != second[1]
+            or not re.fullmatch(r'8[0-9A-F]{7}', lines[1])
+            or lines[1] == '80000000' or lines[3] != '20000000'):
+        return None
+    start, data = text_segment
+    i = off - start
+    if (i < 0 or off % 4 or data[i:i + 4] != original or fill(data, i)
+            or writes[1][0] != off or writes[1][1] == original):
+        return None
+    return hashlib.sha256('\n'.join(lines).encode()).hexdigest()[:32]
+
+
+def parse_cheats(text, text_segment=None):
     """→ (文件头里的 BID 或 '', [{name, master, writes:[(偏移, 字节)] 或 None（有不能编进包的行）}])"""
     text = visible(text)
     m = re.search(r'BID\s*=\s*([0-9A-Fa-f]{16,64})', text.split('\n', 1)[0])
@@ -983,9 +1002,11 @@ def parse_cheats(text):
     for line in text.splitlines():
         s = line.strip()
         h = re.match(r'^([\[{])(.*)[\]}]$', s)
-        if h: cur = {'name': h.group(2).strip(), 'master': h.group(1) == '{', 'writes': [], 'other': False, 'wr': set()}; out.append(cur); continue
+        if h: cur = {'name': h.group(2).strip(), 'master': h.group(1) == '{', 'writes': [], 'other': False, 'wr': set(), 'lines': []}; out.append(cur); continue
         if cur is None or not s or s.startswith('//') or s.startswith('#'): continue
         w = s.split()
+        if text_segment and len(cur['lines']) < 5:
+            cur['lines'].append(' '.join(w).upper())
         if len(w) == 1 and re.fullmatch(r'20[0-9A-Fa-f]{6}', w[0]): continue   # 条件块结束（Atmosphere 只看第 2 位：0 = 结束；有的文件写 20000001），在没有条件块的条目里是空操作
         c = CHEAT_RE.match(w[0]) if len(w) in (3, 4) else None
         if not c or c.group(2) != '0':   # 区域 0 = 主程序；别的类型 / 区域交运行时
@@ -1005,14 +1026,27 @@ def parse_cheats(text):
     #   D-99H5（11-21，超级马力欧 RPG nxcheats）：原先按整份文件算，有一条给 E 装了常量，别的只拿 E 当偏移（= 0）的开关条目全被判成交运行时，
     #   运行时又写不了代码页，开了也被停用（81 条里编进包 0 条）
     master_wr = set().union(*(e['wr'] for e in out if e['master']))
-    return bid, [{k: v for k, v in e.items() if k != 'wr'} | {'writes': e['writes'] if not e['other'] and not (e.get('regs', set()) & (master_wr | e['wr'])) else None}
-                 for e in out if e['writes'] or e['other']]
+    entries = []
+    for e in out:
+        lines = e.pop('lines')
+        stable = not (e.get('regs', set()) & (master_wr | e.pop('wr')))
+        if not e['writes'] and not e['other']:
+            continue
+        if e['other'] or not stable:
+            digest = _held_write(lines, e['writes'], text_segment) if stable and not e['master'] else None
+            if digest:
+                e['writes'] = e['writes'][1:]
+                e['name'] = '@hold:' + digest + ':' + e['name']
+            else:
+                e['writes'] = None
+        entries.append(e)
+    return bid, entries
 
 
-def module_layout(path):
+def module_layout(path, image=None):
     """→ (代码段结尾, ro 开头, 映像结尾含 bss, 键页偏移下界)；键页偏移同 runtime/rewriter/rewriter.c load()：远布局 / 无前移按 16 KB 取整，
     Apple data 与代码段末页共页时基址前移 bias——两种取小的，平台不同也落在键页前"""
-    hdr, segs = nso_image(path)
+    hdr, segs = image or nso_image(path)
     text_end, ro, data = segs[0][0] + len(segs[0][1]), segs[1][0], segs[2][0]
     ln = data + len(segs[2][1]) + struct.unpack_from('<I', hdr, 0x3c)[0]
     bias = (0x4000 - (data & 0x3fff)) & 0x3fff if data < ((text_end + 0x3fff) & ~0x3fff) else 0
@@ -1099,7 +1133,10 @@ def scan_cheats(dirs, exefs, log, ship=None):
     不进包，照旧由运行时 Tamper 每帧执行（services/S2A.Services/Cheats.cs；Atmosphere 语义就是每帧写）；只有写代码区（代码段 + 末页尾巴）的部分
     运行时做不到，编进包。不收的整份 / 整条写进 log。ship 给了（列表）：版本对得上的整份原文 (文件名, 字节) 追加进去（随包带到手机，见 plan CHEAT_SHIP）"""
     path = os.path.join(exefs, 'main'); bid = module_bid(path); out = []
-    text_end, ro, ln, key = module_layout(path)
+    image = nso_image(path)
+    text_end, ro, ln, key = module_layout(path, image)
+    text_segment = image[1][0]
+    del image
     for d in dirs:
         for f in sorted(os.listdir(d)) if os.path.isdir(d) else []:
             if not f.lower().endswith('.txt') or f in ('enabled.txt', 'status.txt'): continue
@@ -1108,7 +1145,7 @@ def scan_cheats(dirs, exefs, log, ship=None):
             except OSError as e:   # 读不了：整份不收、写原因（结果页逐份列出，同「没写构建号」）；原先静默跳过，金手指悄悄少一份
                 log.append(f'不收\tcheat:{f[:40]}\tmain\t{f[:40]}\t读不了：{type(e).__name__}：{" ".join(str(e).split())[:200]}'); continue
             if len(raw) > 4 << 20: log.append(f'不收\tcheat\tmain\t{f[:40]}\t文件超过 4 MB'); continue
-            fbid, entries = parse_cheats(raw.decode('utf-8', 'replace'))
+            fbid, entries = parse_cheats(raw.decode('utf-8', 'replace'), text_segment)
             stem = os.path.splitext(f)[0]
             want = fbid or (stem if re.fullmatch(r'[0-9A-Fa-f]{16}', stem) else '')
             if not want:   # #1321：文件名不是 16 位构建号、首行也没有 BID=：核不了版本，不编进包（写错版本的内存会坏存档）；单独写原因，结果页逐份列出（原先混在「版本不对」里被当成库里别的版本静默略过）

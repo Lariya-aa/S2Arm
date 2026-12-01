@@ -72,6 +72,26 @@ ck('①d 寄存器：A、C（自己不写 E）编进包，B（自己写 E）交�
    er == {'M': [(0x200, bytes(8))], 'A': [(0x100, bytes.fromhex('01000000'))], 'B': None, 'C': [(0x108, bytes.fromhex('03000000'))]})
 _, em = cpatch.parse_cheats('{M}\n400E0000 00000000 00000010\n[D]\n040E0000 00000100 00000001\n')
 ck('①d 主代码写了 E：拿 E 当偏移的条目交运行时', {e['name']: e['writes'] for e in em} == {'M': None, 'D': None})
+# A held-key replacement must restore the executable's actual disabled instruction.
+held_lines = ['040E0000 00000100 D503201F', '80000001', '040E0000 00000100 52800020', '20000000']
+held = '[Held]\n' + '\n'.join(held_lines)
+segment = (0x100, bytes.fromhex('1f2003d5'))
+def held_entry(source, text=segment):
+    return cpatch.parse_cheats(source, text)[1][-1]
+import hashlib
+tag = hashlib.sha256('\n'.join(held_lines).encode()).hexdigest()[:32]
+good = held_entry(held.lower().replace('00000100 ', '00000100  '))
+ck('按住：只编进按下时的字，名字按规范化的原文匹配', good['name'] == '@hold:' + tag + ':held'
+   and good['writes'] == [(0x100, bytes.fromhex('20008052'))])
+for source, seg in [(held, (0x100, bytes(4))), (held, (0x104, segment[1])),
+                    (held.replace('80000001', '80000000'), segment),
+                    (held.replace('00000100 5280', '00000104 5280'), segment),
+                    (held.replace('52800020', 'D503201F'), segment),
+                    ('{Master}\n400E0000 00000000 00000001\n' + held, segment),
+                    (held.replace('[Held]', '{Held}'), segment),
+                    (held + '\n20000000', segment),
+                    (held.replace('D503201F', '00000000'), (0x100, bytes(4)))]:
+    ck('按住：不能编译时保留运行时处理', held_entry(source, seg)['writes'] is None)
 _, sc = cpatch.parse_pchtxt('@nsobid-AB\n@enabled\n00000200\u200b 1F2003D5\n')
 ck('①c pchtxt：地址后的零宽空格去掉，偏移照算（0x200 − 0x100 = 0x100）', sc and sc[0]['writes'] == [(0x100, bytes.fromhex('1F2003D5'))] and not sc[0]['bad'])
 

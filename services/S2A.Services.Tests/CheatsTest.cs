@@ -170,6 +170,168 @@ namespace S2A.Services.Tests
             }
             check("金手指 编译：坏指令回 null（界面显示「指令有误」）", true,
                 new AtmosphereCompiler(exe, 0, 0, 0, fake).Compile("bad", new[] { "ZZZZ" }) == null);
+
+            // 按住型（键控）条目：包里编成一个槽，运行时只切开关、不写代码。
+            //   四行形状：类型 0 的 32 位 main 常量写 / 8000xxxx（键掩码非零）/ 同一目标的另一条常量写 / 20000000。
+            //   合成名 @hold:<四条原始指令 sha256 前 32 位十六进制>:<原条目名>（打包器同一约定）。
+            {
+                var calls = new List<(string File, string Name, bool On)>();
+                var oldSwitch = Cheats.NativeSwitch;
+                Cheats.NativeSwitch = (file, name, on) => { calls.Add((file, name, on)); return true; };
+                try
+                {
+                    var hold = new Cheats.Entry
+                    {
+                        File = "synthetic.txt", Name = "按住【ZR】替换测试值",
+                        Lines = new List<string> { "04000000 00000100 11111111", "80000200", "04000000 00000100 22222222", "20000000" }
+                    };
+                    bool isHold = Cheats.TryHoldEntry(hold, out long mask, out string holdName);
+                    // 掩码 0x200 = ControllerKeys.Zr（1 << 9）
+                    check("金手指 键控：四行形状认得出、掩码 = 0x200（ZR 位）", (true, 0x200L), (isHold, mask));
+                    // 哈希口径：四条原始指令逐词大写、行内单空格、行间 LF、无末尾 LF 的 UTF-8 → sha256 前 32 位十六进制
+                    check("金手指 键控：合成名 = @hold:<sha256 前 32 位>:<原条目名>", "@hold:3ae0210e97a26af395e1d2d51543c684:按住【ZR】替换测试值", holdName);
+                    var messy = new Cheats.Entry
+                    {
+                        File = hold.File, Name = hold.Name,
+                        Lines = new List<string> { "  04000000   00000100  11111111 ", " 80000200", "04000000 00000100 22222222", "20000000  " }
+                    };
+                    Cheats.TryHoldEntry(messy, out _, out string messyName);
+                    check("金手指 键控：逐词大写 + 行内单空格 → 同一份指令同一个合成名", holdName, messyName);
+                    // 不是四行 / 掩码为零 / 目标不一致 / 没有 20000000 收尾 → 不当键控条目
+                    var plain = new Cheats.Entry { File = hold.File, Name = "普通条目", Lines = new List<string> { "04000000 00000100 0000002A" } };
+                    var master = new Cheats.Entry { File = hold.File, Name = "主代码", Master = true, Lines = new List<string>(hold.Lines) };
+                    var five = new Cheats.Entry { File = hold.File, Name = "五行", Lines = new List<string>(hold.Lines) { "04000000 00000104 00000001" } };
+                    var zeroMask = new Cheats.Entry { File = hold.File, Name = "掩码为零", Lines = new List<string> { hold.Lines[0], "80000000", hold.Lines[2], hold.Lines[3] } };
+                    var otherTarget = new Cheats.Entry { File = hold.File, Name = "目标不同", Lines = new List<string> { hold.Lines[0], hold.Lines[1], "04000000 00000104 22222222", hold.Lines[3] } };
+                    var otherRegister = new Cheats.Entry { File = hold.File, Name = "寄存器不同", Lines = new List<string> { hold.Lines[0], hold.Lines[1], "04100000 00000100 22222222", hold.Lines[3] } };
+                    var sameValue = new Cheats.Entry { File = hold.File, Name = "原值相同", Lines = new List<string> { hold.Lines[0], hold.Lines[1], hold.Lines[0], hold.Lines[3] } };
+                    var extraWord = new Cheats.Entry { File = hold.File, Name = "额外词", Lines = new List<string> { hold.Lines[0], "80000200 00000000", hold.Lines[2], hold.Lines[3] } };
+                    var noEnd = new Cheats.Entry { File = hold.File, Name = "没收尾", Lines = new List<string> { hold.Lines[0], hold.Lines[1], hold.Lines[2], "04000000 00000100 00000001" } };
+                    check("金手指 键控：普通 / 主代码 / 五行 / 零掩码 / 目标不同 / 寄存器不同 / 原值相同 / 额外词 / 没收尾都不当候选",
+                        (false, false, false, false, false, false, false, false, false),
+                        (Cheats.TryHoldEntry(plain, out _, out _), Cheats.TryHoldEntry(five, out _, out _), Cheats.TryHoldEntry(zeroMask, out _, out _),
+                         Cheats.TryHoldEntry(otherTarget, out _, out _), Cheats.TryHoldEntry(otherRegister, out _, out _), Cheats.TryHoldEntry(sameValue, out _, out _),
+                         Cheats.TryHoldEntry(extraWord, out _, out _), Cheats.TryHoldEntry(noEnd, out _, out _), Cheats.TryHoldEntry(master, out _, out _)));
+
+                    // 装载：玩家开着 = 解锁等键；不编译代码、不动那个槽
+                    var pHold = new Cheats.Item { Entry = hold };
+                    calls.Clear();
+                    bool routed = Cheats.LoadHoldEntry(pHold, hold, on: true, match: true, loaded: true, (ControllerKeys)0);
+                    check("金手指 键控：开着 = 解锁等键（就绪）、没有编译代码", ("就绪", true, false), (pHold.Status, pHold.HoldArmed, pHold.Code != null));
+                    check("金手指 键控：命中原生槽才接管、装载时槽还是关的", (true, true, 1, false), (routed, pHold.IsHold, calls.Count, calls[0].On));
+
+                    // 按住 ZR：切一次开；按住不放不再切
+                    calls.Clear();
+                    bool changed = false;
+                    Cheats.TickHold(pHold, ControllerKeys.Zr, ref changed);
+                    int afterPress = calls.Count;
+                    bool changed2 = false;
+                    Cheats.TickHold(pHold, ControllerKeys.Zr, ref changed2);
+                    check("金手指 键控：按住 ZR → 切一次开、状态键激活", ("键激活", 1, true), (pHold.Status, afterPress, changed));
+                    check("金手指 键控：按住不放不再切（只在变化时切）", (1, false), (calls.Count, changed2));
+
+                    // 松开：切一次关，状态回就绪
+                    calls.Clear();
+                    bool changed3 = false;
+                    Cheats.TickHold(pHold, (ControllerKeys)0, ref changed3);
+                    check("金手指 键控：松开 → 切一次关、状态回就绪", ("就绪", 1, true), (pHold.Status, calls.Count, changed3));
+
+                    // 按住时关掉：槽要跟着关，不能留在开的状态
+                    calls.Clear();
+                    var p2 = new Cheats.Item { Entry = hold };
+                    Cheats.LoadHoldEntry(p2, hold, on: true, match: true, loaded: true, ControllerKeys.Zr);
+                    calls.Clear();
+                    Cheats.LoadHoldEntry(p2, hold, on: false, match: true, loaded: true, ControllerKeys.Zr);
+                    check("金手指 键控：按住时关掉 → 槽被关掉、状态关", ("关", false, 1, false), (p2.Status, p2.HoldArmed, calls.Count, calls[0].On));
+
+                    // 重载删项（文件或条目没了）：上一轮开着的槽要关掉
+                    calls.Clear();
+                    Cheats.LoadHoldEntry(p2, hold, on: true, match: true, loaded: true, ControllerKeys.Zr);
+                    Cheats.LoadHoldEntry(p2, hold, on: true, match: true, loaded: true, ControllerKeys.Zr);
+                    check("金手指 键控：重载同一条仍命中、按住状态保持", (true, "键激活", 2), (p2.HoldArmed, p2.Status, calls.Count));
+                    calls.Clear();
+                    Cheats.TurnOffMissing(new HashSet<string>());
+                    check("金手指 键控：重载删项 → 槽被关掉", (1, false), (calls.Count, calls[0].On));
+
+                    var pFocus = new Cheats.Item { Entry = hold };
+                    Cheats.LoadHoldEntry(pFocus, hold, on: true, match: true, loaded: true, (ControllerKeys)0);
+                    bool focusChanged = false;
+                    Cheats.TickHold(pFocus, ControllerKeys.Zr, ref focusChanged);
+                    calls.Clear(); focusChanged = false;
+                    var focusTick = Cheats.Tick(new List<Cheats.Item> { pFocus }, (ControllerKeys)0);
+                    check("金手指 键控：焦点丢失交零按键 → 松开并关槽", ("就绪", 1, false, true, true), (pFocus.Status, calls.Count, calls[0].On, focusTick.any, focusTick.changed));
+
+                    // 同形四行没有 @hold 槽时走原普通原生槽，不能仅凭形状判成改代码。
+                    Cheats.NativeSwitch = (file, name, on) => { calls.Add((file, name, on)); return !name.StartsWith("@hold:", StringComparison.Ordinal); };
+                    calls.Clear();
+                    var pNative = new Cheats.Item { Entry = hold };
+                    bool holdMiss = Cheats.LoadHoldEntry(pNative, hold, on: true, match: true, loaded: true, ControllerKeys.Zr);
+                    bool ordinaryPacked = Cheats.ToNative(hold, true);
+                    check("金手指 键控：@hold 未命中 → 不接管，原名普通原生槽照常尝试", (false, false, true, 2, hold.Name),
+                        (holdMiss, pNative.IsHold, ordinaryPacked, calls.Count, calls[1].Name));
+
+                    // 可写数据上的同形四行回退到真实 Tamper：未按键写默认值，按 ZR 写替换值。
+                    Cheats.NativeSwitch = (file, name, on) => { calls.Add((file, name, on)); return false; };
+                    calls.Clear();
+                    var pFallback = new Cheats.Item { Entry = hold };
+                    bool tamperMiss = Cheats.LoadHoldEntry(pFallback, hold, on: true, match: true, loaded: true, (ControllerKeys)0);
+                    var writable = new Fake();
+                    pFallback.Code = new AtmosphereCompiler(Cheats.MainVirtual, 0x9000000000UL, 0, 0, writable).Compile(hold.Name, hold.Lines);
+                    pFallback.Code.IsEnabled = true; pFallback.Status = "生效中";
+                    var oldFrames = Cheats.Frames; Cheats.Frames = () => 1;
+                    Cheats.Tick(new List<Cheats.Item> { pFallback }, (ControllerKeys)0);
+                    int defaultWrites = writable.Writes.Count;
+                    Cheats.Tick(new List<Cheats.Item> { pFallback }, ControllerKeys.Zr);
+                    Cheats.Frames = oldFrames;
+                    check("金手指 键控：@hold 未命中的可写数据 → 原 Tamper 默认值 / ZR 替换值", (false, false, 1, 3, 0x22222222UL),
+                        (tamperMiss, pFallback.IsHold, defaultWrites, writable.Writes.Count, writable.Writes[^1].v));
+
+                    // 版本不符 / 游戏未装载：照旧报那两条
+                    var p5 = new Cheats.Item { Entry = hold };
+                    var p6 = new Cheats.Item { Entry = hold };
+                    Cheats.LoadHoldEntry(p5, hold, on: true, match: false, loaded: true, (ControllerKeys)0);
+                    Cheats.LoadHoldEntry(p6, hold, on: true, match: true, loaded: false, (ControllerKeys)0);
+                    check("金手指 键控：版本不符 / 游戏未装载 → 照旧报那两条", ("版本不符", "游戏未装载"), (p5.Status, p6.Status));
+
+                    // 装载分流：这条走键控分支（不编译代码）；普通条目照旧走普通条目那条路
+                    Cheats.NativeSwitch = (file, name, on) => { calls.Add((file, name, on)); return true; };
+                    calls.Clear();
+                    var p7 = new Cheats.Item { Entry = hold };
+                    routed = Cheats.LoadHoldEntry(p7, hold, on: true, match: true, loaded: true, (ControllerKeys)0);
+                    var p8 = new Cheats.Item { Entry = plain };
+                    bool routedPlain = Cheats.LoadHoldEntry(p8, plain, on: true, match: true, loaded: true, (ControllerKeys)0);
+                    check("金手指 键控：装载分流（键控条目走键控分支、普通条目不走）", (true, "就绪", false, false),
+                        (routed, p7.Status, p7.Code != null, routedPlain));
+
+                    // Tick 分流：键控条目每轮按真实按键切原生层，不编译、不执行
+                    calls.Clear();
+                    Cheats.LoadHoldEntry(p7, hold, on: true, match: true, loaded: true, (ControllerKeys)0);
+                    calls.Clear();
+                    var (tickAny, tickChanged) = Cheats.Tick(new List<Cheats.Item> { p7 }, ControllerKeys.Zr);
+                    check("金手指 键控：Tick 里按真实按键切槽、状态变键激活", ("键激活", 1, true, true), (p7.Status, calls.Count, tickAny, tickChanged));
+
+                    // 掩码口径对齐真机 VM：同样四行交给 AtmosphereCompiler，不按 ZR 只写默认值、按住 ZR 才写第二条
+                    {
+                        var f2 = new Fake();
+                        ITamperProgram c = new AtmosphereCompiler(exe, 0x9000000000UL, 0, 0, f2).Compile("hold", new[] { "04000000 00000010 00000001", "80000200", "04000000 00000010 00000002", "20000000" });
+                        c.IsEnabled = true;
+                        c.Execute((ControllerKeys)0);
+                        int noKey = f2.Writes.Count;
+                        f2.Writes.Clear();
+                        c.Execute(ControllerKeys.Zr);
+                        // 不按 ZR：只写默认值一条；按住 ZR：默认值 + 条件块里那条（值 2）
+                        check("金手指 键控：掩码与真机 VM 同一口径（ZR 位、掩码位全按上才算按住）", (1, 2, 2UL), (noKey, f2.Writes.Count, f2.Writes[^1].v));
+                    }
+                }
+                finally
+                {
+                    Cheats.NativeSwitch = oldSwitch;
+                    // 清掉这轮留在原生层开关表里的键，别影响后面的用例
+                    var flags = System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Static;
+                    ((HashSet<string>)typeof(Cheats).GetField("_native", flags).GetValue(null)).Clear();
+                    ((HashSet<string>)typeof(Cheats).GetField("seenNative", flags).GetValue(null)).Clear();
+                }
+            }
         }
 
         private static bool Observe(Cheats.GameProcess p, ref bool seen) { seen = p.TamperedCodeMemory; return true; }
